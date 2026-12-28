@@ -49,21 +49,38 @@ pub struct StreamInfo {
     pub headers: Vec<(String, String)>,
 }
 
+/// Extraction attempts for a source - whether to force yt-dlp's Android
+/// YouTube player client - in the order they are tried.
+fn client_attempts(source: Source) -> &'static [bool] {
+    match source {
+        // The default clients first. The Android client once gave far more
+        // reliable stream URLs, but with current yt-dlp it often returns no
+        // formats at all, and trying it first cost a failed extraction
+        // (seconds, on every play) before the fallback that works. It stays
+        // as the fallback for videos the default clients cannot handle.
+        Source::YouTube => &[false, true],
+        _ => &[false],
+    }
+}
+
 pub fn extract_stream(url: &str) -> Result<StreamInfo> {
     let source = Source::from_url(url);
-    let android = source == Source::YouTube;
-
-    match extract_stream_with(url, source, android) {
-        Ok(info) => Ok(info),
-        Err(error) if android => {
-            // The Android client is far more reliable for direct stream URLs on
-            // YouTube, but fall back to the default clients for videos it
-            // cannot handle.
-            extract_stream_with(url, source, false)
-                .with_context(|| format!("Android client failed first: {error:#}"))
+    let mut failure: Option<anyhow::Error> = None;
+    for &android in client_attempts(source) {
+        match extract_stream_with(url, source, android) {
+            Ok(info) => return Ok(info),
+            Err(error) => {
+                failure = Some(match failure {
+                    None => error,
+                    // Keep the whole history, the last error on top.
+                    Some(first) => {
+                        error.context(format!("default clients failed first: {first:#}"))
+                    }
+                });
+            }
         }
-        Err(error) => Err(error),
     }
+    Err(failure.unwrap_or_else(|| anyhow::anyhow!("yt-dlp could not extract audio from {source}")))
 }
 
 fn extract_stream_with(url: &str, source: Source, android: bool) -> Result<StreamInfo> {
@@ -79,9 +96,8 @@ fn extract_stream_with(url: &str, source: Source, android: bool) -> Result<Strea
     match source {
         Source::YouTube => {
             if android {
-                // The default youtube client frequently hands out signed URLs
-                // that the CDN rejects with HTTP 403. The Android client's
-                // URLs are much more consistent.
+                // Fallback for videos the default clients cannot extract; see
+                // client_attempts for why they go first.
                 command.args(["--extractor-args", "youtube:player_client=android"]);
             }
             command.args(["--add-header", "Referer:https://www.youtube.com/"]);
@@ -435,6 +451,13 @@ mod tests {
         let info = parse_stream_info(&value).unwrap();
         assert_eq!(info.url, "https://example.com/audio.webm");
         assert_eq!(info.headers.len(), 2);
+    }
+
+    #[test]
+    fn default_clients_are_tried_before_the_android_client() {
+        assert_eq!(client_attempts(Source::YouTube), &[false, true]);
+        assert_eq!(client_attempts(Source::SoundCloud), &[false]);
+        assert_eq!(client_attempts(Source::Web), &[false]);
     }
 
     #[test]
