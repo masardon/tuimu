@@ -18,7 +18,7 @@
 pub mod auth;
 pub mod dropbox;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -137,16 +137,6 @@ impl CycleReport {
             && self.downloaded.is_empty()
             && self.deleted.is_empty()
             && self.conflicts.is_empty()
-    }
-
-    fn touched(&self) -> HashSet<String> {
-        self.uploaded
-            .iter()
-            .chain(&self.downloaded)
-            .chain(&self.deleted)
-            .chain(&self.conflicts)
-            .cloned()
-            .collect()
     }
 }
 
@@ -360,6 +350,8 @@ impl<S: RemoteStore> Engine<S> {
             .collect();
 
         let mut report = CycleReport::default();
+        // Deletions this cycle wrote tombstones for: those are fresh, not stale.
+        let mut tombstoned: Vec<String> = Vec::new();
         for action in plan(&self.state.base, &local, &remote).into_values() {
             match action {
                 Action::Nothing => {}
@@ -415,6 +407,7 @@ impl<S: RemoteStore> Engine<S> {
                             anyhow::anyhow!("could not delete {name} remotely: {error}")
                         })?;
                     self.write_tombstone(&name)?;
+                    tombstoned.push(name.clone());
                     self.state.base.remove(&name);
                     report.deleted.push(name);
                 }
@@ -424,7 +417,7 @@ impl<S: RemoteStore> Engine<S> {
             }
         }
 
-        self.apply_tombstones(&tombstones, &report.touched())?;
+        self.apply_tombstones(&tombstones, &remote, &report, &tombstoned)?;
         self.gc_tombstones(&remote_files)?;
         self.state.save(&self.state_path)?;
         Ok(report)
@@ -568,12 +561,29 @@ impl<S: RemoteStore> Engine<S> {
     }
 
     /// Apply remote tombstones: delete local copies of playlists another
-    /// device deleted. Playlists this cycle already wrote (recreated after a
-    /// delete, or freshly downloaded) are skipped, and applied tombstones
-    /// are removed from the store so they cannot bite twice.
-    fn apply_tombstones(&mut self, tombstones: &[String], touched: &HashSet<String>) -> Result<()> {
+    /// device deleted, and remove applied tombstones from the store so they
+    /// cannot bite twice.
+    ///
+    /// A tombstone next to a live remote playlist is stale - the playlist was
+    /// recreated after the deletion, here or on another device - and is
+    /// cleared instead. Skipping it used to be enough for one cycle only: it
+    /// then outlived the recreating cycle and silently deleted the
+    /// recreated playlist on the next. Freshly written tombstones are left
+    /// alone so they can reach the other devices.
+    fn apply_tombstones(
+        &mut self,
+        tombstones: &[String],
+        remote: &HashMap<String, String>,
+        report: &CycleReport,
+        tombstoned: &[String],
+    ) -> Result<()> {
         for name in tombstones {
-            if touched.contains(name) {
+            if remote.contains_key(name) || report.uploaded.iter().any(|uploaded| uploaded == name)
+            {
+                self.clear_tombstone(name)?;
+                continue;
+            }
+            if tombstoned.iter().any(|deleted| deleted == name) {
                 continue;
             }
             let existed_locally = self.state.base.remove(name).is_some()
@@ -581,13 +591,15 @@ impl<S: RemoteStore> Engine<S> {
             if existed_locally {
                 playlist::delete(&self.dir, name)?;
             }
-            self.store
-                .delete(&format!("{TOMBSTONES_PREFIX}{name}.json"))
-                .map_err(|error| {
-                    anyhow::anyhow!("could not clear the tombstone for {name}: {error}")
-                })?;
+            self.clear_tombstone(name)?;
         }
         Ok(())
+    }
+
+    fn clear_tombstone(&mut self, name: &str) -> Result<()> {
+        self.store
+            .delete(&format!("{TOMBSTONES_PREFIX}{name}.json"))
+            .map_err(|error| anyhow::anyhow!("could not clear the tombstone for {name}: {error}"))
     }
 
     fn gc_tombstones(&mut self, remote_files: &[RemoteFile]) -> Result<()> {
@@ -1051,6 +1063,74 @@ mod tests {
         let report = device(&store, dir_b.clone(), "pc").cycle().expect("b2");
         assert_eq!(report.uploaded, vec!["mix".to_string()]);
         assert!(playlist::load(&dir_b, "mix").expect("load").is_some());
+
+        // Later cycles must not let the stale tombstone bite either. It used
+        // to survive the recreating cycle and then delete the recreated
+        // playlist on the next one - silently, with an empty report - before
+        // a third cycle downloaded it back.
+        for _ in 0..2 {
+            let report = device(&store, dir_b.clone(), "pc")
+                .cycle()
+                .expect("later cycle");
+            assert!(
+                playlist::load(&dir_b, "mix").expect("load").is_some(),
+                "the stale tombstone deleted the recreated playlist: {report:?}"
+            );
+        }
+        assert!(
+            !store
+                .paths()
+                .iter()
+                .any(|path| path.starts_with(TOMBSTONES_PREFIX)),
+            "the tombstone is cleared once the playlist is back"
+        );
+
+        // A, which deleted it, sees a fresh remote playlist and downloads it.
+        let report = device(&store, dir_a.clone(), "pixel").cycle().expect("a3");
+        assert_eq!(report.downloaded, vec!["mix".to_string()]);
+    }
+
+    #[test]
+    fn live_remote_copy_outranks_a_stale_tombstone() {
+        let store = FakeStore::new();
+        let dir_a = dir("stale-a");
+        let dir_b = dir("stale-b");
+        save_local(&dir_a, "mix", &[track("https://a/1", "One")]);
+        device(&store, dir_a.clone(), "pixel").cycle().expect("a1");
+        device(&store, dir_b.clone(), "pc").cycle().expect("b1");
+        playlist::delete(&dir_a, "mix").expect("delete");
+        device(&store, dir_a.clone(), "pixel").cycle().expect("a2");
+
+        // Someone recreates the playlist remotely but leaves the tombstone
+        // behind: an older TuiMu, or a device that crashed between its
+        // upload and the next cleanup. B still holds the old copy.
+        let recreated = playlist::reencode_with_revision(
+            &playlist::read_raw(&dir_b, "mix")
+                .expect("read")
+                .expect("present"),
+            9,
+            "pc",
+        )
+        .expect("reencode");
+        store.files.lock().unwrap().insert(
+            "playlists/mix.json".into(),
+            ("r9".into(), recreated.into_bytes()),
+        );
+
+        for cycle in 0..2 {
+            let report = device(&store, dir_b.clone(), "pc").cycle().expect("cycle");
+            assert!(
+                playlist::load(&dir_b, "mix").expect("load").is_some(),
+                "cycle {cycle}: the tombstone deleted a playlist that is alive remotely: {report:?}"
+            );
+        }
+        assert!(
+            !store
+                .paths()
+                .iter()
+                .any(|path| path.starts_with(TOMBSTONES_PREFIX)),
+            "the stale tombstone is cleared"
+        );
     }
 
     #[test]
