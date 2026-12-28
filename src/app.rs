@@ -2648,6 +2648,85 @@ mod tests {
         }
     }
 
+    /// The drawn screen as text, one line per row.
+    fn rendered(app: &App, width: u16, height: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("terminal");
+        terminal
+            .draw(|frame| crate::ui::draw(frame, app))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn titles_get_the_spare_width() {
+        // With the lyrics panel on, the artist used to take its full width
+        // first, so every result read "TULUS - M…" even at 120 columns.
+        let track = |title: &str| {
+            Track::new(
+                title.into(),
+                "INDO POPULER MUSIC".into(),
+                Some(219.0),
+                "https://example.com/x".into(),
+                Source::YouTube,
+                Quality::Medium,
+            )
+        };
+        let tracks = vec![
+            track("TULUS - Monokrom (Official Music Video)"),
+            track("TULUS - Monokrom (Official Lyric Video)"),
+        ];
+        for (width, visible) in [
+            (120u16, "TULUS - Monokrom (Offic"),
+            (100, "TULUS - Monokrom"),
+        ] {
+            let mut app = test_app();
+            app.all_results = tracks.clone();
+            app.apply_quality_filter();
+            app.queue = tracks.clone();
+            app.focus = Focus::Results;
+            let screen = rendered(&app, width, 24);
+            // Both tracks, in both tables.
+            let rows = screen.lines().filter(|line| line.contains(visible)).count();
+            assert_eq!(
+                rows, 4,
+                "width {width}: both tracks in both tables should show {visible:?}, got:\n{screen}"
+            );
+        }
+    }
+
+    // The footer lists more hints than its two rows hold, and the ones that
+    // used to be cut off first were the last two: help and quit.
+    #[test]
+    fn help_and_quit_hints_survive_narrow_terminals() {
+        let cases = [
+            (56u16, Focus::Results, "? help", "q quit"),
+            (56, Focus::Queue, "? help", "q quit"),
+            (56, Focus::Search, "F1 help", "Ctrl+C quit"),
+            (100, Focus::Results, "? help", "q quit"),
+        ];
+        for (width, focus, help, quit) in cases {
+            let mut app = test_app();
+            app.focus = focus;
+            let screen = rendered(&app, width, 24);
+            assert!(
+                screen.contains(help) && screen.contains(quit),
+                "width {width}: the help/quit hints were cut off, got:\n{screen}"
+            );
+        }
+    }
+
     #[test]
     fn visualizer_bars_render_without_panicking() {
         let mut app = App::with_player(Box::new(FakePlayer), true, true);

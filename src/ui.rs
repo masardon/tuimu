@@ -108,10 +108,12 @@ fn time_column_width(tracks: &[Track]) -> u16 {
 }
 
 /// Column sizing for the track tables in narrow panels. Priorities, in
-/// order: keep TIME and the marker/index columns intact, keep a minimum
-/// TITLE width, shrink ARTIST, and finally abbreviate QUALITY labels —
-/// so panels degrade by truncating text, never by cutting TIME off the
-/// edge. The plan never exceeds the panel: when even the floors do not
+/// order: keep TIME and the marker/index columns intact; give the title the
+/// spare width (the artist keeps its own only once the title has
+/// [`TITLE_SOFT`]); abbreviate QUALITY labels when the title still cannot
+/// reach it; and keep a minimum TITLE width, shrinking ARTIST down to its
+/// floor — so panels degrade by truncating text, never by cutting TIME off
+/// the edge. The plan never exceeds the panel: when even the floors do not
 /// fit, the artist column gives way before the title shrinks.
 #[derive(Debug)]
 struct ColumnPlan {
@@ -127,27 +129,26 @@ struct ColumnPlan {
 const GAPS: u16 = 5; // one column gap between the six columns
 const ARTIST_FLOOR: u16 = 6;
 const TITLE_FLOOR: u16 = 10;
+/// Width the title should reach before the artist column keeps any spare
+/// room: the title identifies the track, and usually names the artist too.
+const TITLE_SOFT: u16 = 24;
 
 fn plan_columns(available: u16, time: u16, index: u16, artist_max: u16) -> ColumnPlan {
     let fixed = 2 + index + time + GAPS;
     let mut quality = 10u16;
     let mut abbreviated = false;
-    let mut artist = artist_max;
 
-    let budget = |quality: u16, artist: u16| fixed + quality + artist + TITLE_FLOOR;
-    if available < budget(quality, artist) {
-        artist = available.saturating_sub(fixed + quality + TITLE_FLOOR);
-        if artist < ARTIST_FLOOR {
-            // Abbreviate quality labels: (Lo) (Med) (Hi) (Loss)
-            abbreviated = true;
-            quality = 6; // "(Loss)" is the longest abbreviation
-            artist = available.saturating_sub(fixed + quality + TITLE_FLOOR);
-            if artist < ARTIST_FLOOR {
-                artist = ARTIST_FLOOR;
-            }
-        }
-        artist = artist.min(artist_max);
+    // The artist gives up its width first, down to its floor, so that the
+    // title can reach TITLE_SOFT.
+    let mut artist = artist_max.min(available.saturating_sub(fixed + quality + TITLE_SOFT));
+    if artist < ARTIST_FLOOR {
+        // Still short with the artist at its floor: abbreviate the quality
+        // labels ((Lo) (Med) (Hi) (Loss)) to buy the title a few columns.
+        abbreviated = true;
+        quality = 6; // "(Loss)" is the longest abbreviation
+        artist = artist_max.min(available.saturating_sub(fixed + quality + TITLE_SOFT));
     }
+    artist = artist.max(ARTIST_FLOOR);
 
     // Whatever room is left goes to the title. When that is less than its
     // floor, the artist gives way first and only then does the title shrink
@@ -664,6 +665,41 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         ],
     };
 
+    // The closing hints (help and quit) are pinned to the right of the
+    // first row. On a narrow terminal the rest wrap and are cut off at the
+    // bottom of the footer, and these two are the ones a new user must not
+    // lose.
+    let pinned_from = hints.len().saturating_sub(2);
+    let pinned = hint_line(&hints[pinned_from..]);
+    let pinned_width = (pinned.width() as u16).min(area.width);
+    let pinned_area = Rect {
+        x: area.right().saturating_sub(pinned_width),
+        width: pinned_width,
+        height: 1,
+        ..area
+    };
+    let flowing = Rect {
+        width: area.width.saturating_sub(pinned_width + 2),
+        ..area
+    };
+
+    // Fill the bar once, so the gap before the pinned hints keeps its colour.
+    frame.render_widget(Block::default().style(Style::default().bg(PANEL_BG)), area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            hint_line(&hints[..pinned_from]),
+            Line::from(Span::styled(
+                "yt-dlp finds the audio · mpv plays it · LrcLib provides lyrics",
+                Style::default().fg(ACCENT_DIM).italic(),
+            )),
+        ])
+        .wrap(Wrap { trim: true }),
+        flowing,
+    );
+    frame.render_widget(Paragraph::new(pinned), pinned_area);
+}
+
+fn hint_line<'a>(hints: &[(&'a str, &'a str)]) -> Line<'a> {
     let mut spans = Vec::new();
     for (index, (key, label)) in hints.iter().enumerate() {
         if index > 0 {
@@ -673,18 +709,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(*label, Style::default().fg(MUTED)));
     }
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(spans),
-            Line::from(Span::styled(
-                "yt-dlp finds the audio · mpv plays it · LrcLib provides lyrics",
-                Style::default().fg(ACCENT_DIM).italic(),
-            )),
-        ])
-        .wrap(Wrap { trim: true })
-        .style(Style::default().bg(PANEL_BG)),
-        area,
-    );
+    Line::from(spans)
 }
 
 fn draw_lyrics_panel(frame: &mut Frame, app: &App, area: Rect) {
@@ -1449,5 +1474,22 @@ mod tests {
         assert_eq!(plan.quality, 6);
         assert_eq!((plan.title, plan.artist), (10, 4));
         assert_eq!(quality_header(plan.abbreviated_quality), "QUAL.~");
+    }
+
+    // The title identifies the track, so it gets the spare width: the
+    // artist used to take its full 20 columns first, leaving titles at the
+    // 10-column floor ("TULUS - M…" for every result) until the terminal
+    // was almost 150 columns wide.
+    #[test]
+    fn the_title_gets_the_spare_width_before_the_artist() {
+        // 56 columns: a 120-column terminal with the lyrics panel on.
+        let plan = plan_columns(56, 5, 4, 20);
+        assert_eq!((plan.title, plan.artist), (24, 6));
+        assert!(!plan.abbreviated_quality);
+        // 46 columns (100-wide terminal): quality abbreviates, the title
+        // still gets everything beyond the floors.
+        let plan = plan_columns(46, 5, 4, 20);
+        assert_eq!((plan.title, plan.artist, plan.quality), (18, 6, 6));
+        assert!(plan.abbreviated_quality);
     }
 }
