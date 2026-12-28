@@ -8,6 +8,8 @@ mod mpv;
 mod playlist;
 mod pulse;
 mod sync;
+#[cfg(test)]
+mod testutil;
 mod ui;
 mod visualizer;
 mod ytdlp;

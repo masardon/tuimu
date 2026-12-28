@@ -533,13 +533,10 @@ fn quality_from_slug(slug: &str) -> Option<Quality> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::TempDir;
 
-    fn test_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("tuimu-playlists-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temp dir");
-        dir
+    fn test_dir(name: &str) -> TempDir {
+        TempDir::new(&format!("playlists-{name}"))
     }
 
     fn track(url: &str) -> Track {

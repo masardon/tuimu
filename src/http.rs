@@ -110,6 +110,14 @@ impl<'a> Request<'a> {
     }
 
     pub fn send(self) -> Result<Response> {
+        // Unit tests are offline by construction: the only requests they may
+        // send go through an explicit fake curl (`curl_bin`), which keeps the
+        // suite hermetic and LrcLib off the test path. The live Dropbox tests
+        // opt back in with TUIMU_LIVE=1.
+        #[cfg(test)]
+        if self.curl_bin.is_none() && std::env::var_os("TUIMU_LIVE").is_none() {
+            bail!("network access is disabled in unit tests (set TUIMU_LIVE=1 to allow it)");
+        }
         // Field-proven on Android: this device's curl streams the response
         // body to stdout even when `-o` is given (the -o file stays empty),
         // while `-D` header dumps work fine. So: body from stdout, status
@@ -264,6 +272,22 @@ mod tests {
             .curl_bin("/nonexistent/curl-for-test")
             .send();
         assert!(result.is_err());
+    }
+
+    // Under `cargo test` nothing but an explicit fake curl reaches the
+    // network: the suite used to hit LrcLib from every test that played a
+    // track, which made it depend on connectivity and on the service's rate
+    // limits, and leaked a header dump per run when the process exited
+    // mid-request.
+    #[test]
+    fn unit_tests_do_not_reach_the_network() {
+        let error = Request::new("https://example.com")
+            .send()
+            .expect_err("offline under test");
+        assert!(
+            format!("{error:#}").contains("disabled in unit tests"),
+            "{error:#}"
+        );
     }
 
     // The supported contract: `-D` headers file, body on stdout.

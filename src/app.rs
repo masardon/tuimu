@@ -2006,6 +2006,7 @@ fn truncate_title(track: &Track) -> String {
 mod tests {
     use super::*;
     use crate::model::{Quality, Source};
+    use crate::testutil::TempDir;
 
     struct FakePlayer;
 
@@ -2037,13 +2038,15 @@ mod tests {
 
     fn test_app() -> App {
         let mut app = App::with_player(Box::new(FakePlayer), true, false);
-        // Tests must not depend on (or touch) this machine's real pairing
-        // and configuration.
+        // Tests must not depend on (or touch) this machine's real pairing and
+        // configuration. The scratch paths are only created by a test that
+        // writes to them, and the device name is pinned rather than read
+        // from the real config file.
         let scratch = std::env::temp_dir().join(format!("tuimu-app-paths-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
-        std::fs::create_dir_all(&scratch).expect("scratch");
         app.config_path = scratch.join("config.toml");
         app.token_path = scratch.join("tokens").join("dropbox.json");
+        app.playlists = PlaylistStore::open(app.playlists.dir().to_path_buf(), "test".into());
         app
     }
 
@@ -2094,9 +2097,7 @@ mod tests {
     #[test]
     fn pairing_result_applies_tokens_and_starts_sync() {
         let mut app = test_app();
-        let scratch = std::env::temp_dir().join(format!("tuimu-pairing-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&scratch);
-        std::fs::create_dir_all(&scratch).expect("scratch");
+        let scratch = TempDir::new("pairing");
         app.config_path = scratch.join("config.toml");
         app.token_path = scratch.join("tokens").join("dropbox.json");
         assert!(!app.sync_paired());
@@ -2114,9 +2115,8 @@ mod tests {
         assert!(config.sync.enabled);
         assert!(!config.device.is_empty());
         // Drain the (doomed) sync worker message so it cannot leak into
-        // other tests, then clean the scratch dir.
+        // other tests; the scratch directory removes itself on the way out.
         app.poll_sync_messages();
-        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
@@ -2292,12 +2292,9 @@ mod tests {
         assert_eq!(app.all_results.len(), 3);
     }
 
-    fn test_app_with_playlist_dir(tag: &str) -> (App, std::path::PathBuf) {
+    fn test_app_with_playlist_dir(tag: &str) -> (App, TempDir) {
         let mut app = test_app();
-        let dir =
-            std::env::temp_dir().join(format!("tuimu-app-playlists-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = TempDir::new(&format!("app-playlists-{tag}"));
         app.playlists = PlaylistStore::open(dir.clone(), "test".into());
         (app, dir)
     }

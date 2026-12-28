@@ -294,7 +294,7 @@ mod tests {
 
     /// Live diagnostic against the real Dropbox API using this device's
     /// pairing. Run explicitly with:
-    /// `cargo test --release live_dropbox_list -- --ignored --nocapture`
+    /// `TUIMU_LIVE=1 cargo test --release live_dropbox_list -- --ignored --nocapture`
     #[test]
     #[ignore = "hits the real Dropbox API"]
     fn live_dropbox_list() {
@@ -306,7 +306,7 @@ mod tests {
     }
 
     /// Live proof that refresh carries over the existing refresh token:
-    /// `cargo test --release live_refresh -- --ignored --nocapture`
+    /// `TUIMU_LIVE=1 cargo test --release live_refresh -- --ignored --nocapture`
     #[test]
     #[ignore = "hits the real Dropbox API"]
     fn live_refresh() {

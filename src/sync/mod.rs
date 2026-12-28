@@ -642,6 +642,7 @@ fn encode_merged(tracks: &[Track], name: &str, revision: u64, device: &str) -> S
 mod tests {
     use super::*;
     use crate::model::{Quality, Source, Track};
+    use crate::testutil::TempDir;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -722,15 +723,8 @@ mod tests {
         }
     }
 
-    fn dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tuimu-sync-{tag}-{}-{}",
-            std::process::id(),
-            crate::model::now_epoch()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temp dir");
-        dir
+    fn dir(tag: &str) -> TempDir {
+        TempDir::new(&format!("sync-{tag}"))
     }
 
     fn track(url: &str, title: &str) -> Track {
@@ -1143,7 +1137,8 @@ mod tests {
                 ("0".into(), b"someone else's folder".to_vec()),
             );
         }
-        let result = device(&store, dir("foreign"), "pixel").cycle();
+        let foreign = dir("foreign");
+        let result = device(&store, foreign.clone(), "pixel").cycle();
         assert!(result.is_err());
         // Nothing leaked into the store.
         assert_eq!(store.paths(), vec!["README.md".to_string()]);
