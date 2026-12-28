@@ -170,8 +170,10 @@ impl<'a> Request<'a> {
         let _ = std::fs::remove_file(&request_body_path);
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            // Truncate very long stderr so error messages stay readable.
-            let stderr = &stderr[..stderr.len().min(400)];
+            // Truncate very long stderr so error messages stay readable. The
+            // cut must respect char boundaries: a byte index can split a
+            // multibyte character, and the panic kills the worker thread.
+            let stderr: String = stderr.chars().take(400).collect();
             bail!(
                 "curl failed ({}): {}\nheaders: {}",
                 output.status,
@@ -280,6 +282,35 @@ mod tests {
         assert_eq!(response.status, 201);
         assert_eq!(response.text(), "ok");
         let _ = std::fs::remove_file(&script);
+    }
+
+    // A multibyte character straddling the stderr cutoff must not panic:
+    // the cut used to be a byte index into a String, which killed the
+    // lyrics or sync worker and left its spinner running forever.
+    #[test]
+    fn multibyte_stderr_is_cut_on_a_char_boundary() {
+        let script = std::env::temp_dir().join("tuimu-fake-curl-multibyte");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env bash\nprintf 'x' >&2\nfor _ in {1..300}; do printf '\\xc3\\xa9' >&2; done\nexit 7\n",
+        )
+        .expect("write script");
+        make_executable(&script);
+
+        let error = Request::new("https://example.com")
+            .curl_bin(script.to_str().unwrap())
+            .send()
+            .expect_err("curl exit 7 is an error");
+        let message = format!("{error:#}");
+        let _ = std::fs::remove_file(&script);
+        assert!(message.contains("curl failed"), "{message}");
+        // 1 ASCII byte + 300 × 'é' (2 bytes each): byte 400 falls inside the
+        // 200th 'é'. The 400-char cut keeps the whole message, 301 chars.
+        assert_eq!(
+            message.chars().filter(|c| *c == 'é').count(),
+            300,
+            "{message}"
+        );
     }
 
     #[cfg(unix)]
