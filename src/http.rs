@@ -5,6 +5,8 @@
 //! already has. Bodies travel over stdin/stdout so binary payloads and long
 //! URLs are safe.
 
+use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -139,7 +141,7 @@ impl<'a> Request<'a> {
             command.arg(format!("{key}: {value}"));
         }
         if let Some(body) = &self.body {
-            std::fs::write(&request_body_path, body).context("could not stage the request body")?;
+            stage_request_body(&request_body_path, body)?;
             command.arg("--data-binary");
             command.arg(format!("@{}", request_body_path.display()));
         }
@@ -199,6 +201,26 @@ impl<'a> Request<'a> {
         })?;
         Ok(Response { status, body })
     }
+}
+
+/// Write the request body to a file only its owner can read: the body can
+/// carry an OAuth code together with its PKCE verifier. (A fresh file every
+/// time, so a stale one from an interrupted run is never reused.)
+fn stage_request_body(path: &Path, body: &[u8]) -> Result<()> {
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .context("could not stage the request body")?;
+    file.write_all(body)
+        .context("could not stage the request body")?;
+    Ok(())
 }
 
 fn excerpt(text: &str) -> String {
@@ -311,6 +333,32 @@ mod tests {
             300,
             "{message}"
         );
+    }
+
+    // The staged body can carry an OAuth code and its PKCE verifier, so it
+    // must not be readable by other users: with a desktop's usual umask 022
+    // a plain write leaves it world-readable for the length of the request.
+    // (The fake curl reports the staged file's mode as the response body, so
+    // this is discriminating wherever the umask is not already restrictive.)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn staged_request_body_is_owner_only() {
+        let script = std::env::temp_dir().join("tuimu-fake-curl-perms");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env bash\nset -e\nhdr=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-D\" ]; then hdr=\"$arg\"; fi\n  if [ \"$prev\" = \"--data-binary\" ]; then stat -c %a \"${arg#@}\"; fi\n  prev=\"$arg\"\ndone\nprintf 'HTTP/1.1 200 OK\\r\\n' > \"$hdr\"\n",
+        )
+        .expect("write script");
+        make_executable(&script);
+
+        let response = Request::new("https://example.com")
+            .method("POST")
+            .body("code=secret&code_verifier=also-secret")
+            .curl_bin(script.to_str().unwrap())
+            .send()
+            .expect("send");
+        let _ = std::fs::remove_file(&script);
+        assert_eq!(response.text().trim(), "600");
     }
 
     #[cfg(unix)]
