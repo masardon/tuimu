@@ -12,8 +12,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The GitHub release takes its name from the tag while the binary reports
+  # the version in Cargo.toml; two of the first four tags disagreed with the
+  # file they shipped.
+  version:
+    name: Tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match version ${version} in Cargo.toml - bump Cargo.toml before tagging"
+            exit 1
+          fi
+
   build:
     name: Build ${{ matrix.arch }}
+    needs: version
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -64,6 +82,7 @@ jobs:
   # bionic binary runs directly in Termux on aarch64 devices.
   build-android:
     name: Build android (aarch64)
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -2,8 +2,9 @@
 
 # TuiMu Installation Script
 # - Linux: installs a pre-built release binary without requiring Cargo.
-# - Termux (Android): installs build/runtime dependencies via pkg and
-#   builds from source (there is no pre-built Android release).
+# - Termux (Android): installs dependencies via pkg, then installs a pre-built
+#   Android release when one exists for the architecture and otherwise builds
+#   from source.
 
 set -e
 

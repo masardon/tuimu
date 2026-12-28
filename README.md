@@ -204,6 +204,7 @@ Paste a single Spotify track URL - TuiMu pulls the title from Spotify's public o
 - `TUIMU_PULSEAUDIO` - override pulseaudio executable (default: `pulseaudio`)
 - `TUIMU_AO` - force mpv's audio output (e.g. `pulse`, `opensles`). On Termux, `pulse` is selected automatically
 - `TUIMU_DROPBOX_CLIENT_ID` - override the Dropbox app key used for sync (development)
+- `TUIMU_HTTP_DEBUG` - keep the raw headers, body and curl stderr of every HTTP request (lyrics, Spotify, sync) in the temp directory as `tuimu-http-*`, to diagnose transport problems
 
 ### Playlist Sync (optional)
 
@@ -299,10 +300,11 @@ If you encounter issues:
    which yt-dlp mpv rustc curl
    ```
 
-3. **Try with verbose output**:
+3. **Keep the raw HTTP traffic for inspection** (lyrics, Spotify, sync):
    ```bash
-   RUST_LOG=debug tuimu
+   TUIMU_HTTP_DEBUG=1 tuimu
    ```
+   Every request then leaves its response headers, body and curl stderr in the temp directory as `tuimu-http-*`.
 
 4. **Reset the application state**:
    ```bash

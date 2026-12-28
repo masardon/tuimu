@@ -288,8 +288,10 @@ pub fn form_urlencoded(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-/// Random base64url token from `/dev/urandom` (fallback: time + pid hash,
-/// still unguessable enough for `state`, never used for keys).
+/// Random base64url token from `/dev/urandom`. The PKCE verifier is a
+/// secret, so the fallback for a system without `/dev/urandom` also mixes in
+/// the process-local seed of the standard hasher (seeded by the operating
+/// system) besides the time and the pid, and is long enough for any request.
 fn random_token(chars: usize) -> String {
     let wanted = chars * 3 / 4 + 1;
     if let Ok(mut file) = fs::File::open("/dev/urandom") {
@@ -299,9 +301,14 @@ fn random_token(chars: usize) -> String {
             return token.chars().take(chars).collect();
         }
     }
-    let entropy = format!("{}-{}", crate::model::now_epoch(), std::process::id());
-    let digest = Sha256::digest(entropy.as_bytes());
-    URL_SAFE_NO_PAD.encode(digest)
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write(crate::model::now_epoch().to_string().as_bytes());
+    hasher.write(&std::process::id().to_le_bytes());
+    let digest = Sha256::digest(hasher.finish().to_le_bytes());
+    let mut bytes = digest.to_vec();
+    bytes.extend_from_slice(&Sha256::digest(digest));
+    URL_SAFE_NO_PAD.encode(bytes).chars().take(chars).collect()
 }
 
 pub fn pkce_challenge(verifier: &str) -> String {
@@ -400,6 +407,24 @@ mod tests {
         assert_eq!(pending.challenge().len(), 43); // sha256 base64url, unpadded
         assert_ne!(pending.challenge(), pending.verifier);
         assert_eq!(pending.challenge(), pkce_challenge(&pending.verifier));
+    }
+
+    // The verifier (64 chars) and the state (24 chars) must both come out at
+    // the requested length, from urandom or from the fallback alike.
+    #[test]
+    fn random_tokens_have_the_requested_length_and_differ() {
+        for chars in [24, 64] {
+            let a = random_token(chars);
+            let b = random_token(chars);
+            assert_eq!(a.len(), chars, "{a}");
+            assert_eq!(b.len(), chars, "{b}");
+            assert_ne!(a, b);
+            assert!(
+                a.bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+                "{a}"
+            );
+        }
     }
 
     #[test]
