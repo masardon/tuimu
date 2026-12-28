@@ -350,7 +350,12 @@ impl App {
             self.playlist_scan_at = Instant::now();
             if self.playlists.external_changes() {
                 self.refresh_playlist_picker();
-                self.set_status("Playlists changed on disk.", false);
+                // A cycle in flight writes playlist files itself; those are
+                // not news, and its files are folded into the watcher's
+                // baseline when it reports back.
+                if !self.sync_busy {
+                    self.set_status("Playlists changed on disk.", false);
+                }
             }
         }
 
@@ -578,6 +583,12 @@ impl App {
                             }
                         )
                     };
+                    // Fold the files this cycle wrote into the watcher's
+                    // baseline, so they are not announced as external changes.
+                    if !report.is_empty() {
+                        self.playlists.external_changes();
+                        self.refresh_playlist_picker();
+                    }
                     if !report.conflicts.is_empty() {
                         self.set_status(
                             format!("Sync kept both copies of: {}", report.conflicts.join(", ")),
@@ -2643,6 +2654,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn own_sync_writes_are_not_reported_as_external_changes() {
+        let (mut app, _dir) = test_app_with_playlist_dir("own-sync");
+        app.playlists.external_changes(); // prime the watcher
+        app.set_status("Playing: something", false);
+
+        // A cycle is in flight and lands a playlist on disk.
+        app.sync_busy = true;
+        playlist::save(app.playlists.dir(), "from-sync", &[track(Quality::High)]).expect("save");
+        app.playlist_scan_at = Instant::now() - PLAYLIST_SCAN_INTERVAL;
+        app.poll_background();
+        assert_eq!(
+            app.status, "Playing: something",
+            "the app's own sync write was announced"
+        );
+
+        // The cycle reports; its files are folded into the baseline.
+        app.sync_tx
+            .send(SyncMessage::Cycle(Ok(CycleReport {
+                downloaded: vec!["from-sync".into()],
+                ..CycleReport::default()
+            })))
+            .expect("send");
+        app.poll_background();
+        assert!(!app.sync_busy);
+        assert_eq!(app.status, "Playing: something", "{}", app.status);
+
+        // A write by another process is still announced.
+        playlist::save(app.playlists.dir(), "foreign", &[]).expect("save");
+        app.playlist_scan_at = Instant::now() - PLAYLIST_SCAN_INTERVAL;
+        app.poll_background();
+        assert!(app.status.contains("changed on disk"), "{}", app.status);
     }
 
     /// The drawn screen as text, one line per row.
