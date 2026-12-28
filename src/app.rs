@@ -748,12 +748,28 @@ impl App {
 
     pub fn handle_paste(&mut self, text: &str) {
         let text = text.replace(['\r', '\n'], " ");
+        let text = text.trim();
         if let PlaylistUi::NamePrompt { input, .. } = &mut self.playlist_ui {
-            input.insert_str(text.trim());
+            input.insert_str(text);
+            return;
+        }
+        // The pairing wizard owns the keyboard while it is open, so it owns
+        // pastes too: they go to its text field, or nowhere. The manual
+        // fallback exists for a code that is far too long to type.
+        if !matches!(self.sync_ui, SyncUi::None) {
+            match &mut self.sync_ui {
+                SyncUi::Intro { input } => input.insert_str(text),
+                SyncUi::Waiting { manual, input, .. } => {
+                    // A paste into the browser mode can only mean one thing.
+                    *manual = true;
+                    input.insert_str(text);
+                }
+                SyncUi::None | SyncUi::Paired { .. } | SyncUi::Failed { .. } => {}
+            }
             return;
         }
         if self.focus == Focus::Search && !self.help {
-            self.input.insert_str(text.trim());
+            self.input.insert_str(text);
         }
     }
 
@@ -2101,6 +2117,36 @@ mod tests {
         // other tests, then clean the scratch dir.
         app.poll_sync_messages();
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn paste_reaches_the_sync_wizard_fields() {
+        let mut app = test_app();
+        app.focus = Focus::Results;
+
+        // The device-name prompt (prefilled with the device name) takes a
+        // paste after the prefill is cleared.
+        app.handle_key(key(KeyCode::Char('Y')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_paste("my phone\n");
+        let SyncUi::Intro { input } = &app.sync_ui else {
+            panic!("intro state")
+        };
+        assert_eq!(input.value(), "my phone");
+
+        // Waiting for the browser: a paste can only be the code, so it lands
+        // in the manual field - never in the search box behind the wizard.
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_paste("AUTHORIZATION_CODE_123");
+        let SyncUi::Waiting { manual, input, .. } = &app.sync_ui else {
+            panic!("waiting state")
+        };
+        assert!(manual);
+        assert_eq!(input.value(), "AUTHORIZATION_CODE_123");
+        assert!(
+            app.input.is_empty(),
+            "the code must not leak into the search box"
+        );
     }
 
     #[test]
