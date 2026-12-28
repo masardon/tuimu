@@ -111,7 +111,9 @@ fn time_column_width(tracks: &[Track]) -> u16 {
 /// order: keep TIME and the marker/index columns intact, keep a minimum
 /// TITLE width, shrink ARTIST, and finally abbreviate QUALITY labels —
 /// so panels degrade by truncating text, never by cutting TIME off the
-/// edge.
+/// edge. The plan never exceeds the panel: when even the floors do not
+/// fit, the artist column gives way before the title shrinks.
+#[derive(Debug)]
 struct ColumnPlan {
     marker: u16,
     index: u16,
@@ -147,19 +149,48 @@ fn plan_columns(available: u16, time: u16, index: u16, artist_max: u16) -> Colum
         artist = artist.min(artist_max);
     }
 
-    let title = available
-        .saturating_sub(fixed + quality + artist)
-        .max(TITLE_FLOOR);
+    // Whatever room is left goes to the title. When that is less than its
+    // floor, the artist gives way first and only then does the title shrink
+    // below the floor, so the columns always add up to the panel width.
+    let room = i32::from(available) - i32::from(fixed + quality + artist);
+    let floor = i32::from(TITLE_FLOOR);
+    let artist = i32::from(artist);
+    let (title, artist) = if room >= floor {
+        (room, artist)
+    } else {
+        // The artist gives way before the title shrinks below its floor.
+        let cut = (floor - room).min(artist);
+        ((room + cut).max(0), artist - cut)
+    };
 
     ColumnPlan {
         marker: 2,
         index,
-        title,
-        artist,
+        title: title as u16,
+        artist: artist as u16,
         time,
         quality,
         abbreviated_quality: abbreviated,
     }
+}
+
+fn quality_header(abbreviated: bool) -> &'static str {
+    if abbreviated { "QUAL.~" } else { "QUALITY~" }
+}
+
+/// Table constraints for a plan. The fixed columns are `Min` so that, should
+/// a plan ever exceed its panel, the layout solver squeezes TITLE and
+/// ARTIST (the `Length` columns) instead of TIME or QUALITY - a right-aligned
+/// duration that loses a column loses its *leading* digit (40:23 -> 0:23).
+fn column_constraints(plan: &ColumnPlan) -> [Constraint; 6] {
+    [
+        Constraint::Min(plan.marker),
+        Constraint::Min(plan.index),
+        Constraint::Length(plan.title),
+        Constraint::Length(plan.artist),
+        Constraint::Min(plan.time),
+        Constraint::Min(plan.quality),
+    ]
 }
 
 fn quality_text(quality: Quality, abbreviated: bool) -> String {
@@ -232,14 +263,7 @@ fn draw_search(frame: &mut Frame, app: &App, area: Rect) {
         4,
         20,
     );
-    let widths = [
-        Constraint::Length(plan.marker),
-        Constraint::Length(plan.index),
-        Constraint::Length(plan.title),
-        Constraint::Length(plan.artist),
-        Constraint::Length(plan.time),
-        Constraint::Length(plan.quality),
-    ];
+    let widths = column_constraints(&plan);
     let current_url = app.current_track().map(|track| track.url.as_str());
     let rows = app.results.iter().enumerate().map(|(index, track)| {
         let is_current = current_url == Some(track.url.as_str());
@@ -254,8 +278,15 @@ fn draw_search(frame: &mut Frame, app: &App, area: Rect) {
     });
     let table = Table::new(rows, widths)
         .header(
-            Row::new(["", "SRC", "TITLE", "ARTIST", "TIME", "QUALITY~"])
-                .style(Style::default().fg(MUTED).bold()),
+            Row::new([
+                "",
+                "SRC",
+                "TITLE",
+                "ARTIST",
+                "TIME",
+                quality_header(plan.abbreviated_quality),
+            ])
+            .style(Style::default().fg(MUTED).bold()),
         )
         .column_spacing(1)
         .row_highlight_style(highlight_style(focused))
@@ -380,14 +411,7 @@ fn draw_queue(frame: &mut Frame, app: &App, area: Rect) {
         3,
         14,
     );
-    let widths = [
-        Constraint::Length(plan.marker),
-        Constraint::Length(plan.index),
-        Constraint::Length(plan.title),
-        Constraint::Length(plan.artist),
-        Constraint::Length(plan.time),
-        Constraint::Length(plan.quality),
-    ];
+    let widths = column_constraints(&plan);
     let rows = app.queue.iter().enumerate().map(|(index, track)| {
         let is_current = app.current == Some(index);
         let marker = if is_current { "▶" } else { " " };
@@ -423,8 +447,15 @@ fn draw_queue(frame: &mut Frame, app: &App, area: Rect) {
 
     let table = Table::new(rows, widths)
         .header(
-            Row::new(["", "#", "TITLE", "ARTIST", "TIME", "QUALITY~"])
-                .style(Style::default().fg(MUTED).bold()),
+            Row::new([
+                "",
+                "#",
+                "TITLE",
+                "ARTIST",
+                "TIME",
+                quality_header(plan.abbreviated_quality),
+            ])
+            .style(Style::default().fg(MUTED).bold()),
         )
         .column_spacing(1)
         .row_highlight_style(highlight_style(focused))
@@ -1375,5 +1406,48 @@ fn repeat_label(mode: RepeatMode) -> &'static str {
         RepeatMode::Off => "off",
         RepeatMode::All => "all",
         RepeatMode::One => "one",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Fixed columns must keep their width at every panel size: a
+    // right-aligned duration that loses a column loses its leading digit.
+    #[test]
+    fn plan_always_fits_and_keeps_the_fixed_columns() {
+        // 23 is the smallest panel the six columns can fit in at all.
+        for available in 23u16..120 {
+            let plan = plan_columns(available, 7, 3, 14);
+            let total = 2 + plan.index + plan.title + plan.artist + plan.time + plan.quality + GAPS;
+            assert!(
+                total <= available,
+                "available {available}: columns sum to {total} ({plan:?})"
+            );
+            assert_eq!(plan.time, 7, "available {available}");
+            if total < available {
+                // Leftover room only once there is nothing left to show.
+                assert_eq!((plan.title, plan.artist), (0, 0), "available {available}");
+            }
+        }
+    }
+
+    #[test]
+    fn wide_panels_give_the_artist_its_full_width() {
+        let plan = plan_columns(76, 5, 4, 20);
+        assert_eq!((plan.title, plan.artist, plan.quality), (30, 20, 10));
+        assert!(!plan.abbreviated_quality);
+        assert_eq!(quality_header(plan.abbreviated_quality), "QUALITY~");
+    }
+
+    #[test]
+    fn narrow_panels_shrink_the_artist_before_the_title() {
+        // 36 columns: an 80-column terminal with the lyrics panel on.
+        let plan = plan_columns(36, 5, 4, 20);
+        assert!(plan.abbreviated_quality);
+        assert_eq!(plan.quality, 6);
+        assert_eq!((plan.title, plan.artist), (10, 4));
+        assert_eq!(quality_header(plan.abbreviated_quality), "QUAL.~");
     }
 }

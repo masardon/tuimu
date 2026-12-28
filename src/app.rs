@@ -2550,6 +2550,59 @@ mod tests {
     }
 
     #[test]
+    fn time_and_quality_survive_narrow_panels() {
+        // Phone-portrait widths with the lyrics panel on. A right-aligned
+        // duration that loses a column loses its leading digit (40:23 shows
+        // as 0:23), so TIME must keep its width at every size: the title and
+        // artist columns give way instead. Each table is rendered alone so a
+        // label surviving in one cannot mask it being cut in the other.
+        let durations = [(600.0, "10:00"), (2423.0, "40:23"), (5261.0, "1:27:41")];
+        let tracks: Vec<Track> = durations
+            .iter()
+            .map(|(secs, _)| {
+                Track::new(
+                    "TULUS - Monokrom".into(),
+                    "Tulus".into(),
+                    Some(*secs),
+                    "https://example.com/x".into(),
+                    Source::YouTube,
+                    Quality::Medium,
+                )
+            })
+            .collect();
+        for width in [58u16, 62, 66, 70, 74, 78, 80] {
+            for results_only in [true, false] {
+                let mut app = test_app();
+                if results_only {
+                    app.all_results = tracks.clone();
+                    app.apply_quality_filter();
+                } else {
+                    app.queue = tracks.clone();
+                    app.current = Some(0);
+                }
+                app.focus = Focus::Results;
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24))
+                        .expect("terminal");
+                terminal
+                    .draw(|frame| crate::ui::draw(frame, &app))
+                    .expect("draw");
+                let buffer = terminal.backend().buffer();
+                let content: String = (0..buffer.area.area() as usize)
+                    .map(|i| buffer.content[i].symbol().to_string())
+                    .collect();
+                let table = if results_only { "results" } else { "queue" };
+                for label in ["10:00", "40:23", "1:27:41", "(Med)"] {
+                    assert!(
+                        content.contains(label),
+                        "width {width} ({table}): {label} was cut, got:\n{content}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn visualizer_bars_render_without_panicking() {
         let mut app = App::with_player(Box::new(FakePlayer), true, true);
         app.viz_bars = (0..BANDS)
